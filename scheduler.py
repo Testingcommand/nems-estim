@@ -189,7 +189,7 @@ def rebuild_schedule(patients):
         patient["Conflict"] = ""
         if patient.get("Status") in PROVIDERS and not patient.get("Provider Room"):
             patient["Provider Room"] = PROVIDERS[patient["Status"]]
-        if patient.get("Arrival") and patient.get("Appt Time"):
+        if patient.get("Arrival") and patient.get("Appt Time") and not patient.get("Flow Override"):
             patient["Flow Suggestion"] = suggest_flow(patient["Appt Time"], patient["Arrival"])
     conflicts = get_estim_conflicts(patients)
     for patient in patients:
@@ -249,7 +249,8 @@ def choose_estim(patient, needed, reason=""):
         patient["Stage"] = "Waiting for Estim"
     else:
         patient["Estim Room"] = ""
-        patient["Stage"] = "Ready to Leave"
+        # Skipping Estim does not complete the visit if the provider has not seen the patient.
+        patient["Stage"] = "Ready to Leave" if patient.get("Provider Seen") else "Waiting for Provider"
     return patient
 
 def mark_completed(patient):
