@@ -11,13 +11,18 @@ STAGES = [
     "Waiting for Estim",
     "Estim in Progress",
     "Move to Provider",
+    "At Provider",
     "Waiting for Provider",
+    "Provider Decision",
     "Ready to Leave",
     "Completed",
 ]
 
 def now_local():
     return datetime.now(TIMEZONE)
+
+def now_stamp():
+    return now_local().isoformat(timespec="seconds")
 
 def parse_time(value, day=None):
     """Accept 9, 930, 930a, 230p, 2:30pm, 14:30 and standard AM/PM."""
@@ -38,19 +43,14 @@ def parse_time(value, day=None):
         raw = raw[:-1]
     try:
         if ":" in raw:
-            if suffix:
-                parsed = datetime.strptime(raw + suffix, "%I:%M%p")
-            else:
-                parsed = datetime.strptime(raw, "%H:%M")
+            parsed = datetime.strptime(raw + suffix, "%I:%M%p") if suffix else datetime.strptime(raw, "%H:%M")
         elif raw.isdigit() and len(raw) <= 2:
             hour = int(raw)
             if suffix:
                 parsed = datetime.strptime(f"{hour}:00{suffix}", "%I:%M%p")
             elif hour == 12:
                 parsed = datetime.strptime("12:00PM", "%I:%M%p")
-            elif 0 <= hour <= 11:
-                parsed = datetime.strptime(f"{hour}:00", "%H:%M")
-            elif 13 <= hour <= 23:
+            elif 0 <= hour <= 11 or 13 <= hour <= 23:
                 parsed = datetime.strptime(f"{hour}:00", "%H:%M")
             else:
                 return None
@@ -83,35 +83,21 @@ def display_time(value):
 def normalize_patient(patient):
     patient.setdefault("id", str(uuid4()))
     defaults = {
-        "Patient": "",
-        "Status": "",
-        "Provider Room": "",
-        "Appt Time": "",
-        "Arrival": "",
-        "Estim Needed": True,
-        "Stage": "Waiting for Estim",
-        "Estim Room": "",
-        "Actual Estim Start": "",
-        "Actual Estim End": "",
-        "Provider Seen": False,
-        "Provider Seen At": "",
-        "Patient Moved": False,
-        "Patient Moved At": "",
-        "Estim Done": False,
-        "Flow Suggestion": "Estim First",
-        "Conflict": "",
-        "Created At": now_local().strftime("%H:%M"),
+        "Patient": "", "Status": "", "Provider Room": "", "Appt Time": "",
+        "Arrival": "", "Estim Needed": True, "Estim Decision Pending": False,
+        "Estim Skip Reason": "", "Stage": "Waiting for Estim", "Estim Room": "",
+        "Actual Estim Start": "", "Actual Estim End": "", "Provider Seen": False,
+        "Provider Seen At": "", "Patient Moved": False, "Patient Moved At": "",
+        "Estim Done": False, "Flow Suggestion": "Estim First", "Conflict": "",
+        "Created At": now_stamp(), "Room Preference": "",
     }
     for key, value in defaults.items():
         patient.setdefault(key, value)
+    if patient.get("Status") in PROVIDERS and not patient.get("Provider Room"):
+        patient["Provider Room"] = PROVIDERS[patient["Status"]]
 
-    # Migrate older v4 records while preserving their current progress.
-    # In v4.1, Estim-first patients were stored as "Waiting for Provider"
-    # immediately after Estim finished. Promote those records to the explicit handoff stage.
-    if (patient.get("Stage") == "Waiting for Provider"
-            and patient.get("Estim Needed", True)
-            and patient.get("Estim Done")
-            and not patient.get("Provider Seen")):
+    # Migrate older records while preserving actual progress.
+    if patient.get("Stage") == "Waiting for Provider" and patient.get("Estim Done") and not patient.get("Provider Seen"):
         patient["Stage"] = "Move to Provider"
     if patient.get("Stage") not in STAGES:
         if patient.get("Estim Done"):
@@ -119,23 +105,16 @@ def normalize_patient(patient):
         elif patient.get("Actual Estim Start"):
             patient["Stage"] = "Estim in Progress"
         elif patient.get("Provider Seen"):
-            patient["Stage"] = "Waiting for Estim" if patient.get("Estim Needed", True) else "Ready to Leave"
+            patient["Stage"] = "Provider Decision" if patient.get("Estim Decision Pending") else ("Waiting for Estim" if patient.get("Estim Needed", True) else "Ready to Leave")
         else:
             patient["Stage"] = "Waiting for Estim" if patient.get("Estim Needed", True) else "Waiting for Provider"
-
-    if patient.get("Status") in PROVIDERS:
-        patient["Provider Room"] = PROVIDERS[patient["Status"]]
     if patient.get("Estim Done") and not patient.get("Actual Estim End"):
         patient["Actual Estim End"] = patient.get("Estim End", "")
     return patient
 
 def suggest_appointment(patients, provider, now=None):
     now = now or now_local()
-    times = [
-        parse_time(p.get("Appt Time"), now.date())
-        for p in patients
-        if p.get("Status") == provider and p.get("Appt Time")
-    ]
+    times = [parse_time(p.get("Appt Time"), now.date()) for p in patients if p.get("Status") == provider and p.get("Appt Time")]
     times = [value for value in times if value]
     if times:
         candidate = max(times) + timedelta(minutes=PROVIDER_MINUTES)
@@ -155,9 +134,7 @@ def suggest_flow(appt, arrival, now=None):
     early_by = (appointment - arrived).total_seconds() / 60
     if early_by > MAX_EARLY_MINUTES:
         return "Review timing"
-    if early_by >= EARLY_MINUTES:
-        return "Estim First"
-    return "Provider First"
+    return "Estim First" if early_by >= EARLY_MINUTES else "Provider First"
 
 def arrival_message(patient, now=None):
     now = now or now_local()
@@ -174,89 +151,110 @@ def arrival_message(patient, now=None):
         return f"Arrived {int(difference)} min early"
     return "Arrived close to appointment time"
 
-def assign_estim_room(patients, patient):
-    occupied = {
-        p.get("Estim Room")
+def _active_room_assignments(patients, exclude_id=None):
+    return {
+        p.get("Estim Room"): p
         for p in patients
-        if p.get("id") != patient.get("id") and p.get("Stage") == "Estim in Progress"
+        if p.get("id") != exclude_id
+        and p.get("Stage") == "Estim in Progress"
+        and p.get("Estim Room") in ESTIM_ROOMS
     }
-    return next((room for room in ESTIM_ROOMS if room not in occupied), None)
 
-def _overlap(start_a, end_a, start_b, end_b):
-    return start_a < end_b and start_b < end_a
+def room_is_available(patients, room, exclude_id=None):
+    return room in ESTIM_ROOMS and room not in _active_room_assignments(patients, exclude_id)
 
-def get_estim_conflicts(patients, now=None):
-    now = now or now_local()
-    reservations = []
-    for patient in patients:
-        if patient.get("Stage") != "Estim in Progress":
-            continue
-        start = parse_time(patient.get("Actual Estim Start"), now.date())
-        room = patient.get("Estim Room")
-        if start and room in ESTIM_ROOMS:
-            # Active sessions occupy their room until staff marks Estim complete.
-            expected_end = max(start + timedelta(minutes=ESTIM_MINUTES), now)
-            reservations.append((patient, room, start, expected_end))
+def assign_estim_room(patients, patient):
+    active = _active_room_assignments(patients, patient.get("id"))
+    preferred = patient.get("Estim Room")
+    if preferred in ESTIM_ROOMS and preferred not in active:
+        return preferred
+    return next((room for room in ESTIM_ROOMS if room not in active), None)
+
+def get_estim_conflicts(patients):
     conflicts = {}
-    for index, (p1, room1, start1, end1) in enumerate(reservations):
-        for p2, room2, start2, end2 in reservations[index + 1:]:
-            if room1 == room2 and _overlap(start1, end1, start2, end2):
-                conflicts.setdefault(p1["id"], []).append(
-                    f"Room {room1} also assigned to {p2.get('Patient', 'another patient')}"
-                )
-                conflicts.setdefault(p2["id"], []).append(
-                    f"Room {room2} also assigned to {p1.get('Patient', 'another patient')}"
-                )
+    occupied = {}
+    for patient in patients:
+        if patient.get("Stage") == "Estim in Progress" and patient.get("Estim Room") in ESTIM_ROOMS:
+            room = patient["Estim Room"]
+            if room in occupied:
+                other = occupied[room]
+                conflicts.setdefault(patient["id"], []).append(f"Room {room} also assigned to {other.get('Patient', 'another patient')}")
+                conflicts.setdefault(other["id"], []).append(f"Room {room} also assigned to {patient.get('Patient', 'another patient')}")
+            occupied[room] = patient
     return conflicts
 
 def rebuild_schedule(patients):
     for patient in patients:
         normalize_patient(patient)
         patient["Conflict"] = ""
+        if patient.get("Status") in PROVIDERS and not patient.get("Provider Room"):
+            patient["Provider Room"] = PROVIDERS[patient["Status"]]
+        if patient.get("Arrival") and patient.get("Appt Time"):
+            patient["Flow Suggestion"] = suggest_flow(patient["Appt Time"], patient["Arrival"])
     conflicts = get_estim_conflicts(patients)
     for patient in patients:
         patient["Conflict"] = "; ".join(conflicts.get(patient.get("id"), []))
     return patients
 
-def start_estim(patients, patient):
-    room = assign_estim_room(patients, patient)
+def start_estim(patients, patient, selected_room=None):
+    room = selected_room if selected_room in ESTIM_ROOMS else patient.get("Estim Room")
+    if room not in ESTIM_ROOMS:
+        room = assign_estim_room(patients, patient)
     if room is None:
-        raise ValueError("All Estim rooms are occupied. Complete an active session or check room assignments.")
+        raise ValueError("All Estim rooms are occupied. Complete an active session or select an available room.")
+    if not room_is_available(patients, room, patient.get("id")):
+        raise ValueError(f"Estim Room {room} is already occupied. Choose another room.")
     patient["Estim Room"] = room
-    patient["Actual Estim Start"] = now_local().strftime("%H:%M")
+    patient["Actual Estim Start"] = now_stamp()
     patient["Actual Estim End"] = ""
     patient["Estim Done"] = False
+    patient["Estim Needed"] = True
+    patient["Estim Decision Pending"] = False
     patient["Stage"] = "Estim in Progress"
     return patient
 
 def finish_estim(patient):
     patient["Estim Done"] = True
-    patient["Actual Estim End"] = now_local().strftime("%H:%M")
+    patient["Actual Estim End"] = now_stamp()
+    patient["Stage"] = "Ready to Leave" if patient.get("Provider Seen") and patient.get("Estim Needed") else "Move to Provider"
     patient["Estim Room"] = ""
-    patient["Stage"] = "Ready to Leave" if patient.get("Provider Seen") else "Move to Provider"
     return patient
 
 def mark_patient_moved(patient):
     patient["Patient Moved"] = True
-    patient["Patient Moved At"] = now_local().strftime("%H:%M")
-    patient["Stage"] = "Waiting for Provider"
+    patient["Patient Moved At"] = now_stamp()
+    patient["Stage"] = "At Provider"
     return patient
 
 def mark_provider_seen(patient):
     patient["Provider Seen"] = True
-    patient["Provider Seen At"] = now_local().strftime("%H:%M")
-    if not patient.get("Estim Needed", True) or patient.get("Estim Done"):
+    patient["Provider Seen At"] = now_stamp()
+    if patient.get("Estim Done") or not patient.get("Estim Needed", True):
+        patient["Estim Decision Pending"] = False
         patient["Stage"] = "Ready to Leave"
     elif patient.get("Stage") == "Estim in Progress":
-        # Provider saw the patient while Estim was still in progress.
         patient["Stage"] = "Estim in Progress"
+    elif patient.get("Flow Suggestion") == "Provider First" or patient.get("Estim Decision Pending"):
+        patient["Estim Decision Pending"] = True
+        patient["Stage"] = "Provider Decision"
     else:
+        patient["Stage"] = "Ready to Leave"
+
+def choose_estim(patient, needed, reason=""):
+    patient["Estim Needed"] = bool(needed)
+    patient["Estim Decision Pending"] = False
+    patient["Estim Skip Reason"] = "" if needed else (reason or "Not needed")
+    if needed:
+        patient["Estim Done"] = False
         patient["Stage"] = "Waiting for Estim"
+    else:
+        patient["Estim Room"] = ""
+        patient["Stage"] = "Ready to Leave"
     return patient
 
 def mark_completed(patient):
     patient["Stage"] = "Completed"
-    patient["Completed At"] = now_local().strftime("%H:%M")
+    patient["Completed At"] = now_stamp()
     return patient
 
 def reopen_patient(patient):
@@ -264,9 +262,25 @@ def reopen_patient(patient):
     patient.pop("Completed At", None)
     return patient
 
+def elapsed_estim(patient, now=None):
+    raw = patient.get("Actual Estim Start")
+    if not raw:
+        return None
+    try:
+        start = datetime.fromisoformat(raw)
+        if start.tzinfo is None:
+            start = start.replace(tzinfo=TIMEZONE)
+        end_raw = patient.get("Actual Estim End")
+        end = datetime.fromisoformat(end_raw) if end_raw else (now or now_local())
+        if end.tzinfo is None:
+            end = end.replace(tzinfo=TIMEZONE)
+        return max(0, int((end - start).total_seconds()))
+    except (ValueError, TypeError):
+        return None
+
 def room_status(patients):
     occupied = {}
     for patient in patients:
         if patient.get("Stage") == "Estim in Progress" and patient.get("Estim Room"):
-            occupied[patient["Estim Room"]] = patient.get("Patient", "Occupied")
+            occupied[patient["Estim Room"]] = patient
     return {room: occupied.get(room) for room in ESTIM_ROOMS}
