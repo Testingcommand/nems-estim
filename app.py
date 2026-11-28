@@ -12,6 +12,18 @@ from scheduler import (
 )
 
 st.set_page_config(page_title=APP_NAME, page_icon="🏥", layout="wide")
+st.markdown("""
+<style>
+    .block-container {padding-top: 2rem; padding-bottom: 3rem; padding-left: 3rem; padding-right: 3rem; max-width: 1600px;}
+    div[data-testid="stVerticalBlock"] > div:has(> div[data-testid="stExpander"]) {margin-bottom: 0.6rem;}
+    div[data-testid="stMetric"] {padding: 0.35rem 0.2rem;}
+    div[data-testid="stForm"] {padding: 1rem 1.2rem; border-radius: 0.7rem;}
+    .stButton button {min-height: 2.55rem;}
+    @media (max-width: 900px) {
+        .block-container {padding-left: 1rem; padding-right: 1rem;}
+    }
+</style>
+""", unsafe_allow_html=True)
 st_autorefresh(interval=REFRESH_SECONDS * 1000, key="nems_refresh")
 
 now = now_local()
@@ -91,36 +103,64 @@ st.divider()
 
 # Add patient
 with st.expander("Add Patient", expanded=True):
+    st.markdown("#### Patient details")
+    add_provider = st.radio(
+        "Provider",
+        list(PROVIDERS),
+        horizontal=True,
+        key="add_provider_choice",
+    )
+    suggested_appt = suggest_appointment(patients, add_provider)
+    suggested_display = display_time(suggested_appt)
+    st.caption(f"Suggested next appointment for {add_provider}: **{suggested_display}** · You can change it below.")
     with st.form("add_patient", clear_on_submit=True):
-        c1, c2, c3 = st.columns(3)
-        name = c1.text_input("Patient last name")
-        provider = c2.selectbox("Provider", list(PROVIDERS))
-        appointment = c3.text_input("Appointment time", placeholder="9:30 AM or 0930")
+        c1, c2 = st.columns([1.2, 1])
+        name = c1.text_input("Patient last name", placeholder="Last name")
+        appointment = c2.text_input("Appointment time", value=suggested_display, placeholder="9:30 AM")
+        c3, c4 = st.columns([1, 1])
+        arrival = c3.text_input("Arrival time", value=now.strftime("%I:%M %p").lstrip("0"))
+        estim_needed_initial = c4.checkbox("Estim expected", value=True)
+        if appointment.strip() and arrival.strip() and parse_time(appointment) and parse_time(arrival):
+            suggested_flow = suggest_flow(appointment, arrival)
+        else:
+            suggested_flow = "Estim First"
+        st.markdown("#### Suggested patient flow")
+        st.caption(f"Based on arrival and appointment time, the suggested order is **{suggested_flow}**. You can change it.")
+        flow_choice = st.radio(
+            "Initial order",
+            ["Estim First", "Provider First"],
+            index=0 if suggested_flow == "Estim First" else 1,
+            horizontal=True,
+            key="add_flow_choice",
+        )
         add = st.form_submit_button("Add patient", type="primary", use_container_width=True)
         if add:
             if not name.strip():
                 st.error("Enter a patient last name.")
             elif appointment.strip() and not parse_time(appointment):
-                st.error("Enter a valid time, such as 9:30 AM, 930a, or 14:30.")
+                st.error("Enter a valid appointment time, such as 9:30 AM, 930a, or 14:30.")
+            elif arrival.strip() and not parse_time(arrival):
+                st.error("Enter a valid arrival time.")
             else:
-                arrival_time = now.strftime("%H:%M")
                 appt_display = display_time(appointment) if appointment.strip() else ""
-                flow = suggest_flow(appt_display, arrival_time)
+                arrival_display = display_time(arrival) if arrival.strip() else now.strftime("%H:%M")
                 patient = {
                     "id": now_stamp() + "-" + str(len(patients)),
                     "Patient": name.strip(),
-                    "Status": provider,
+                    "Status": add_provider,
                     "Appt Time": appt_display,
-                    "Provider Room": PROVIDERS[provider],
+                    "Provider Room": PROVIDERS[add_provider],
                     "Estim Room": "",
-                    "Estim Start": "",
-                    "Next Step": "",
                     "Estim Done": False,
-                    "Arrival": arrival_time,
-                    "Flow Suggestion": flow,
-                    "Stage": "Waiting for Provider" if flow == "Provider First" else "Waiting for Estim",
-                    "Estim Needed": True,
+                    "Arrival": arrival_display,
+                    "Flow Suggestion": flow_choice,
+                    "Flow Override": flow_choice != suggested_flow,
+                    "Stage": "Waiting for Estim" if flow_choice == "Estim First" else "Waiting for Provider",
+                    "Estim Needed": bool(estim_needed_initial),
+                    "Estim Decision Pending": False,
                 }
+                if not estim_needed_initial:
+                    patient["Estim Skip Reason"] = "Not needed"
                 patients.append(patient)
                 save_and_refresh(patients)
 
@@ -163,6 +203,9 @@ else:
             message = arrival_message(patient)
             if message:
                 st.caption(message)
+            flow_text = patient.get("Flow Suggestion", "")
+            if flow_text:
+                st.caption(f"Suggested order: **{flow_text}**" + (" · Manually adjusted" if patient.get("Flow Override") else ""))
             if patient.get("Conflict"):
                 st.error(patient["Conflict"])
 
@@ -275,10 +318,11 @@ else:
                     save_and_refresh(patients)
 
             with st.expander("Edit patient details", expanded=False):
-                e1, e2, e3 = st.columns(3)
+                e1, e2, e3 = st.columns([1.2, 1, 1])
                 new_name = e1.text_input("Last name", value=patient.get("Patient", ""), key=f"edit_name_{pid}")
-                new_provider = e2.selectbox("Provider", list(PROVIDERS), index=list(PROVIDERS).index(patient.get("Status")) if patient.get("Status") in PROVIDERS else 0, key=f"edit_provider_{pid}")
+                new_provider = e2.radio("Provider", list(PROVIDERS), index=list(PROVIDERS).index(patient.get("Status")) if patient.get("Status") in PROVIDERS else 0, horizontal=True, key=f"edit_provider_{pid}")
                 new_appt = e3.text_input("Appointment", value=patient.get("Appt Time", ""), key=f"edit_appt_{pid}")
+                new_flow = st.radio("Patient order", ["Estim First", "Provider First"], index=0 if patient.get("Flow Suggestion") == "Estim First" else 1, horizontal=True, key=f"edit_flow_{pid}")
                 if st.button("Save patient details", key=f"edit_save_{pid}"):
                     if not new_name.strip():
                         st.error("Patient last name cannot be blank.")
@@ -290,6 +334,10 @@ else:
                         p["Status"] = new_provider
                         p["Provider Room"] = PROVIDERS[new_provider]
                         p["Appt Time"] = display_time(new_appt) if new_appt.strip() else ""
+                        p["Flow Suggestion"] = new_flow
+                        p["Flow Override"] = True
+                        if not p.get("Provider Seen") and p.get("Stage") in ("Waiting for Estim", "Waiting for Provider"):
+                            p["Stage"] = "Waiting for Estim" if new_flow == "Estim First" else "Waiting for Provider"
                         save_and_refresh(patients)
 
 st.divider()
