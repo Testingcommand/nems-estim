@@ -1,4 +1,4 @@
-"""Daily SQLite board. All staff must use the same persistent app/database."""
+"""Temporary daily SQLite board. Data is cleared automatically on a new day."""
 import json
 import os
 import sqlite3
@@ -9,15 +9,13 @@ from config import TIMEZONE
 DB_PATH = Path(os.environ.get("NEMS_ESTIM_DB", "data/nems_estim.db"))
 DB_PATH.parent.mkdir(parents=True, exist_ok=True)
 
-class ConcurrentUpdateError(Exception):
-    pass
-
 ALLOWED_FIELDS = {
     "id", "Patient", "Status", "Provider Room", "Appt Time", "Arrival",
-    "Estim Needed", "Stage", "Estim Room", "Actual Estim Start",
-    "Actual Estim End", "Provider Seen", "Provider Seen At",
-    "Patient Moved", "Patient Moved At", "Estim Done", "Flow Suggestion",
-    "Conflict", "Created At", "Completed At", "Estim End",
+    "Estim Needed", "Estim Decision Pending", "Estim Skip Reason", "Stage",
+    "Estim Room", "Actual Estim Start", "Actual Estim End", "Provider Seen",
+    "Provider Seen At", "Patient Moved", "Patient Moved At", "Estim Done",
+    "Flow Suggestion", "Conflict", "Created At", "Completed At", "Estim End",
+    "Room Preference",
 }
 
 def _today():
@@ -53,44 +51,27 @@ def _clean(records):
         for patient in records if isinstance(patient, dict)
     ]
 
-def load_board():
+def load_patients():
     _initialize()
     with _connect() as connection:
         row = connection.execute(
-            "SELECT patients_json, revision FROM daily_board WHERE board_date=?",
+            "SELECT patients_json FROM daily_board WHERE board_date=?",
             (_today(),)
         ).fetchone()
-    if not row:
-        return [], 0
-    return _clean(json.loads(row[0])), int(row[1])
+    return _clean(json.loads(row[0])) if row else []
 
-def save_patients(patients, expected_revision=None):
+def save_patients(patients):
     _initialize()
     payload = json.dumps(_clean(patients), ensure_ascii=False)
     with _connect() as connection:
-        connection.execute("BEGIN IMMEDIATE")
-        row = connection.execute(
-            "SELECT revision FROM daily_board WHERE board_date=?",
-            (_today(),)
-        ).fetchone()
-        current_revision = int(row[0]) if row else 0
-        if expected_revision is not None and current_revision != expected_revision:
-            connection.rollback()
-            raise ConcurrentUpdateError(
-                "The board changed in another browser. Refresh the board and retry your action."
-            )
-        new_revision = current_revision + 1
         connection.execute("""
-            INSERT INTO daily_board
-            (board_date, patients_json, revision, updated_at)
-            VALUES (?, ?, ?, ?)
+            INSERT INTO daily_board (board_date, patients_json, revision, updated_at)
+            VALUES (?, ?, 1, ?)
             ON CONFLICT(board_date) DO UPDATE SET
                 patients_json=excluded.patients_json,
-                revision=excluded.revision,
+                revision=daily_board.revision + 1,
                 updated_at=excluded.updated_at
-        """, (_today(), payload, new_revision, datetime.now(TIMEZONE).isoformat()))
-        connection.commit()
-    return new_revision
+        """, (_today(), payload, datetime.now(TIMEZONE).isoformat()))
 
-def reset_patients(expected_revision=None):
-    return save_patients([], expected_revision)
+def reset_patients():
+    save_patients([])
