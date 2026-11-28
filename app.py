@@ -1,354 +1,305 @@
 import streamlit as st
-from datetime import timedelta
+from datetime import datetime
 from streamlit_autorefresh import st_autorefresh
 
-from config import APP_NAME, REFRESH_SECONDS, PROVIDERS, ESTIM_ROOMS
-from storage import load_board, save_patients, reset_patients, ConcurrentUpdateError
+from config import APP_NAME, TIMEZONE, REFRESH_SECONDS, PROVIDERS, ESTIM_ROOMS
+from storage import load_patients, save_patients, reset_patients
 from scheduler import (
-    now_local, parse_time, format_time, display_time, normalize_patient,
-    rebuild_schedule, suggest_appointment, suggest_flow, arrival_message,
+    rebuild_schedule, parse_time, display_time, now_local, now_stamp,
     start_estim, finish_estim, mark_patient_moved, mark_provider_seen,
-    mark_completed, reopen_patient, room_status, STAGES
+    choose_estim, mark_completed, reopen_patient, room_status,
+    elapsed_estim, room_is_available, arrival_message, suggest_appointment, suggest_flow,
 )
 
 st.set_page_config(page_title=APP_NAME, page_icon="🏥", layout="wide")
-st.markdown("""
-<style>
-.block-container {max-width: 1500px; padding-top: 1rem; padding-bottom: 2rem;}
-div[data-testid="stMetric"] {
-  border: 1px solid var(--secondary-background-color);
-  border-radius: 12px; padding: 10px; background: var(--secondary-background-color);
-}
-div.stButton > button {border-radius: 9px; min-height: 2.45rem;}
-.small-muted {color: var(--secondary-text-color); font-size: .88rem;}
-.patient-row {padding: .25rem 0;}
-</style>
-""", unsafe_allow_html=True)
+st_autorefresh(interval=REFRESH_SECONDS * 1000, key="nems_refresh")
 
-st_autorefresh(interval=max(10, int(REFRESH_SECONDS)) * 1000, key="nems_auto_refresh")
 now = now_local()
-st.title("NEMS Estim")
-st.caption(f"Daily patient flow · {now.strftime('%A, %B %d, %Y')} · Updated {now.strftime('%I:%M:%S %p').lstrip('0')}")
+today = now.strftime("%Y-%m-%d")
 
-def load_data():
-    items, rev = load_board()
-    return rebuild_schedule(items), rev
+def save_and_refresh(records):
+    save_patients(rebuild_schedule(records))
+    st.rerun()
 
-try:
-    patients, revision = load_data()
-except Exception as exc:
-    st.error("Unable to load the patient board. Check the database and hosting configuration.")
-    st.exception(exc)
-    st.stop()
+def get_patient(records, pid):
+    return next(p for p in records if p.get("id") == pid)
 
-def commit(updated):
-    try:
-        cleaned = rebuild_schedule(updated)
-        save_patients(cleaned, expected_revision=revision)
-        st.rerun()
-    except ConcurrentUpdateError as exc:
-        st.warning(str(exc))
-        st.info("Use Refresh before retrying so you do not overwrite another staff member's update.")
-        st.stop()
+def elapsed_label(seconds):
+    if seconds is None:
+        return "—"
+    minutes, secs = divmod(seconds, 60)
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours:02d}:{minutes:02d}:{secs:02d}" if hours else f"{minutes:02d}:{secs:02d}"
 
-def copy_patients():
-    return [dict(patient) for patient in patients]
-
-def find_patient(items, patient_id):
-    return next(patient for patient in items if str(patient.get("id")) == str(patient_id))
-
-def patient_sort_key(patient):
-    value = parse_time(patient.get("Appt Time"), now.date())
-    return (value is None, value or now, patient.get("Patient", "").casefold())
-
-def stage_badge(stage):
+def stage_color(stage):
     return {
-        "Waiting for Estim": "🟡 Waiting for Estim",
-        "Estim in Progress": "🔵 Estim in Progress",
-        "Move to Provider": "🟠 Move to Provider",
-        "Waiting for Provider": "🟣 Waiting for Provider",
-        "Ready to Leave": "🟢 Ready to Leave",
-        "Completed": "⚪ Completed",
-    }.get(stage, stage)
+        "Estim in Progress": "🟢",
+        "Move to Provider": "🟠",
+        "At Provider": "🔵",
+        "Provider Decision": "🟣",
+        "Ready to Leave": "✅",
+        "Completed": "☑️",
+    }.get(stage, "⚪")
 
-# Sidebar controls
-with st.sidebar:
-    st.subheader("Board controls")
-    if st.button("↻ Refresh now", use_container_width=True):
-        st.rerun()
-    st.caption(f"Auto-refresh: every {REFRESH_SECONDS} seconds")
-    st.caption(f"Board revision: {revision}")
-    st.divider()
-    search_text = st.text_input("Search patient", placeholder="Last name / identifier")
-    provider_filter = st.multiselect("Filter providers", list(PROVIDERS.keys()), default=list(PROVIDERS.keys()))
-    stage_filter = st.multiselect(
-        "Show stages",
-        STAGES,
-        default=["Waiting for Estim", "Estim in Progress", "Move to Provider", "Waiting for Provider", "Ready to Leave"]
-    )
-    show_completed = st.checkbox("Include completed patients", value=False)
+st.title("NEMS Estim")
+st.caption(f"Daily Patient Flow Dashboard · {today} · Auto-refresh every {REFRESH_SECONDS} seconds")
+
+patients = rebuild_schedule(load_patients())
+save_patients(patients)
+
+head_left, head_right = st.columns([4, 1])
+head_left.caption(f"Current time: {now.strftime('%I:%M:%S %p').lstrip('0')}")
+if head_right.button("Refresh now", use_container_width=True):
+    st.rerun()
+
+# Summary
+active = [p for p in patients if p.get("Stage") != "Completed"]
+in_estim = [p for p in active if p.get("Stage") == "Estim in Progress"]
+ready = [p for p in active if p.get("Stage") == "Ready to Leave"]
+review = [p for p in active if p.get("Conflict") or p.get("Flow Suggestion") == "Review timing"]
+m1, m2, m3, m4 = st.columns(4)
+m1.metric("Active patients", len(active))
+m2.metric("In Estim", len(in_estim))
+m3.metric("Ready to leave", len(ready))
+m4.metric("Needs review", len(review))
+
+st.divider()
+
+# Room dashboard
+st.subheader("Estim Room Status")
+room_cols = st.columns(len(ESTIM_ROOMS))
+rooms = room_status(patients)
+for col, room in zip(room_cols, ESTIM_ROOMS):
+    patient = rooms[room]
+    with col:
+        with st.container(border=True):
+            st.markdown(f"**Room {room}**")
+            if patient:
+                seconds = elapsed_estim(patient)
+                start_raw = patient.get("Actual Estim Start", "")
+                try:
+                    start_display = datetime.fromisoformat(start_raw).strftime("%I:%M:%S %p").lstrip("0")
+                except (ValueError, TypeError):
+                    start_display = start_raw or "Unknown"
+                st.success(f"In use · {patient.get('Patient', 'Patient')}")
+                st.caption(f"Started: {start_display}")
+                st.metric("Elapsed", elapsed_label(seconds))
+            else:
+                st.info("Available")
+
+st.divider()
 
 # Add patient
-with st.expander("＋ Add patient", expanded=(len(patients) == 0)):
-    provider = st.radio("Provider", list(PROVIDERS.keys()), horizontal=True, key="add_provider")
-    suggested_appt = suggest_appointment(patients, provider, now)
-    suggested_flow = suggest_flow(suggested_appt, now.strftime("%H:%M"), now)
-    with st.form("add_patient_form", clear_on_submit=True):
-        patient_name = st.text_input("Patient last name / identifier")
-        appointment_raw = st.text_input(
-            "Appointment time",
-            value=display_time(suggested_appt),
-            help="Suggested as the next 30-minute slot for this provider. You can override it. Examples: 9, 930a, 2:30pm, 1430."
-        )
-        arrival_raw = st.text_input(
-            "Arrival time",
-            value=now.strftime("%I:%M %p").lstrip("0"),
-            help="Examples: 9, 930a, 2:30pm, 1430."
-        )
-        estim_needed = st.checkbox("Estim needed", value=True)
-        initial_order = st.radio(
-            "Initial order",
-            ["Estim first", "Provider first"],
-            index=0 if suggested_flow == "Estim First" else 1,
-            horizontal=True,
-            help="This is a suggestion based on arrival time. Follow provider direction if different."
-        )
-        add_patient = st.form_submit_button("Add to board", type="primary", use_container_width=True)
-
-    if add_patient:
-        if not patient_name.strip():
-            st.error("Enter a patient last name or approved identifier.")
-        else:
-            appointment = parse_time(appointment_raw, now.date())
-            arrival = parse_time(arrival_raw, now.date())
-            if appointment is None or arrival is None:
-                st.error("Time not recognized. Try 9, 930a, 2:30pm, or 14:30.")
+with st.expander("Add Patient", expanded=True):
+    with st.form("add_patient", clear_on_submit=True):
+        c1, c2, c3 = st.columns(3)
+        name = c1.text_input("Patient last name")
+        provider = c2.selectbox("Provider", list(PROVIDERS))
+        appointment = c3.text_input("Appointment time", placeholder="9:30 AM or 0930")
+        add = st.form_submit_button("Add patient", type="primary", use_container_width=True)
+        if add:
+            if not name.strip():
+                st.error("Enter a patient last name.")
+            elif appointment.strip() and not parse_time(appointment):
+                st.error("Enter a valid time, such as 9:30 AM, 930a, or 14:30.")
             else:
-                stage = "Waiting for Estim" if estim_needed and initial_order == "Estim first" else "Waiting for Provider"
-                new_patient = normalize_patient({
-                    "Patient": patient_name.strip(),
+                arrival_time = now.strftime("%H:%M")
+                appt_display = display_time(appointment) if appointment.strip() else ""
+                flow = suggest_flow(appt_display, arrival_time)
+                patient = {
+                    "id": now_stamp() + "-" + str(len(patients)),
+                    "Patient": name.strip(),
                     "Status": provider,
+                    "Appt Time": appt_display,
                     "Provider Room": PROVIDERS[provider],
-                    "Appt Time": format_time(appointment),
-                    "Arrival": format_time(arrival),
-                    "Estim Needed": estim_needed,
-                    "Stage": stage,
-                    "Flow Suggestion": suggest_flow(format_time(appointment), format_time(arrival), now),
-                })
-                try:
-                    commit(patients + [new_patient])
-                except ConcurrentUpdateError as exc:
-                    st.warning(str(exc))
+                    "Estim Room": "",
+                    "Estim Start": "",
+                    "Next Step": "",
+                    "Estim Done": False,
+                    "Arrival": arrival_time,
+                    "Flow Suggestion": flow,
+                    "Stage": "Waiting for Provider" if flow == "Provider First" else "Waiting for Estim",
+                    "Estim Needed": True,
+                }
+                patients.append(patient)
+                save_and_refresh(patients)
 
-# Derived lists and dashboard
-active_patients = [p for p in patients if p.get("Stage") != "Completed"]
-visible_completed = [p for p in patients if p.get("Stage") == "Completed"]
-rooms = room_status(patients)
-room_busy = sum(value is not None for value in rooms.values())
-ready_count = sum(p.get("Stage") == "Ready to Leave" for p in patients)
-in_estim_count = sum(p.get("Stage") == "Estim in Progress" for p in patients)
-move_count = sum(p.get("Stage") == "Move to Provider" for p in patients)
+# Board controls
+st.subheader("Patient Flow")
+ctrl1, ctrl2, ctrl3, ctrl4 = st.columns([1, 1, 2, 2])
+if ctrl1.button("Expand all", use_container_width=True):
+    st.session_state["patients_expanded"] = True
+    st.rerun()
+if ctrl2.button("Collapse all", use_container_width=True):
+    st.session_state["patients_expanded"] = False
+    st.rerun()
+search = ctrl3.text_input("Search patient", placeholder="Last name")
+show_completed = ctrl4.checkbox("Show completed patients", value=False)
 
-st.subheader("Clinic overview")
-metric_cols = st.columns(4)
-metric_cols[0].metric("Active patients", len(active_patients))
-metric_cols[1].metric("Estim in progress", in_estim_count)
-metric_cols[2].metric("Move to provider", move_count)
-metric_cols[3].metric("Ready to leave", ready_count)
+visible = [
+    p for p in patients
+    if (show_completed or p.get("Stage") != "Completed")
+    and (not search.strip() or search.lower() in p.get("Patient", "").lower())
+]
+visible.sort(key=lambda p: (p.get("Appt Time") or "99:99", p.get("Arrival") or ""))
 
-with st.container(border=True):
-    st.markdown("**Provider queues**")
-    queue_cols = st.columns(len(PROVIDERS))
-    for col, provider_name in zip(queue_cols, PROVIDERS):
-        queue = [p for p in active_patients if p.get("Status") == provider_name]
-        waiting = sum(p.get("Stage") in ("Waiting for Provider", "Move to Provider") for p in queue)
-        next_appt = min(
-            [parse_time(p.get("Appt Time"), now.date()) for p in queue if parse_time(p.get("Appt Time"), now.date())],
-            default=None
-        )
-        with col:
-            st.metric(provider_name, f"{len(queue)} active", f"{waiting} awaiting provider")
-            st.caption(f"Next appointment: {display_time(format_time(next_appt)) if next_appt else '—'}")
-
-with st.container(border=True):
-    st.markdown("**Estim room status**")
-    room_cols = st.columns(len(ESTIM_ROOMS))
-    for col, room in zip(room_cols, ESTIM_ROOMS):
-        occupant = rooms.get(room)
-        with col:
-            if occupant:
-                st.warning(f"Room {room} · Occupied")
-                st.caption(occupant)
-            else:
-                st.success(f"Room {room} · Available")
-
-st.divider()
-st.subheader("Patient board")
-st.caption("Compact list first. Expand a patient for one-click workflow actions and details.")
-
-# Patient list ordered by appointment time, then filtered.
-filtered = []
-for patient in patients:
-    if patient.get("Status") not in provider_filter:
-        continue
-    if patient.get("Stage") == "Completed" and not show_completed:
-        continue
-    if patient.get("Stage") not in stage_filter and not (patient.get("Stage") == "Completed" and show_completed):
-        continue
-    if search_text.strip() and search_text.strip().casefold() not in patient.get("Patient", "").casefold():
-        continue
-    filtered.append(patient)
-filtered.sort(key=patient_sort_key)
-
-if not filtered:
-    st.info("No patients match the current filters.")
+if not visible:
+    st.info("No patients to display. Add a patient above.")
 else:
-    for patient in filtered:
+    expanded = st.session_state.get("patients_expanded", False)
+    for patient in visible:
         pid = patient["id"]
-        stage = patient.get("Stage", "")
-        appt = display_time(patient.get("Appt Time")) or "—"
-        arrival = display_time(patient.get("Arrival")) or "—"
-        title = f"{patient.get('Patient', 'Unknown')}  ·  {appt}  ·  {patient.get('Status', '—')}  ·  {stage_badge(stage)}"
-        with st.expander(title, expanded=(stage == "Move to Provider")):
-            top_left, top_right = st.columns([3, 1])
-            with top_left:
-                st.markdown(f"**Provider room {patient.get('Provider Room') or '—'}**")
-                st.caption(f"Appointment {appt} · Arrival {arrival}")
-                timing = arrival_message(patient, now)
-                if timing:
-                    if "review timing" in timing.lower() or "after appointment" in timing.lower():
-                        st.warning(timing)
-                    else:
-                        st.caption(timing)
-            with top_right:
-                st.metric("Status", stage)
+        stage = patient.get("Stage", "Waiting for Estim")
+        room = patient.get("Estim Room")
+        appt = display_time(patient.get("Appt Time", ""))
+        title = f"{stage_color(stage)}  {patient.get('Patient', 'Unnamed')}  ·  {patient.get('Status', '')}  ·  Appt {appt or '—'}  ·  {stage}"
+        with st.expander(title, expanded=expanded):
+            top1, top2, top3, top4 = st.columns(4)
+            top1.write(f"**Provider:** {patient.get('Status', '—')}")
+            top2.write(f"**Provider room:** {patient.get('Provider Room') or PROVIDERS.get(patient.get('Status'), '—')}")
+            top3.write(f"**Appointment:** {appt or '—'}")
+            top4.write(f"**Arrival:** {display_time(patient.get('Arrival', '')) or '—'}")
 
-            if stage == "Move to Provider":
-                room = patient.get("Provider Room") or "unassigned"
-                st.success(f"➡️ MOVE TO PROVIDER ROOM {room}")
-                st.caption("Estim is complete. Confirm when the patient has physically moved to the provider room.")
-            elif stage == "Ready to Leave":
-                st.success("Visit steps complete — patient is ready to leave.")
-            elif stage == "Completed":
-                st.caption(f"Completed at {display_time(patient.get('Completed At')) or '—'}")
-
-            detail_cols = st.columns(3)
-            detail_cols[0].write(f"**Estim:** {'Needed' if patient.get('Estim Needed') else 'Not needed'}")
-            detail_cols[1].write(f"**Estim room:** {patient.get('Estim Room') or '—'}")
-            detail_cols[2].write(f"**Provider seen:** {'Yes' if patient.get('Provider Seen') else 'No'}")
-            if patient.get("Actual Estim Start"):
-                st.caption(f"Estim started {display_time(patient.get('Actual Estim Start'))}")
-            if patient.get("Actual Estim End"):
-                st.caption(f"Estim completed {display_time(patient.get('Actual Estim End'))}")
-            if patient.get("Patient Moved"):
-                st.caption(f"Patient moved at {display_time(patient.get('Patient Moved At')) or '—'}")
-            if patient.get("Provider Seen"):
-                st.caption(f"Provider seen at {display_time(patient.get('Provider Seen At')) or '—'}")
+            message = arrival_message(patient)
+            if message:
+                st.caption(message)
             if patient.get("Conflict"):
-                st.error("Room conflict: " + patient["Conflict"])
+                st.error(patient["Conflict"])
 
-            st.markdown("**Actions**")
-            action_cols = st.columns(3)
-            if stage == "Waiting for Estim":
-                if action_cols[0].button("▶ Start Estim", key=f"start_{pid}", type="primary", use_container_width=True):
-                    updated = [dict(p) for p in patients]
-                    try:
-                        start_estim(updated, find_patient(updated, pid))
-                        commit(updated)
-                    except ValueError as exc:
-                        st.warning(str(exc))
-            elif stage == "Estim in Progress":
-                if action_cols[0].button("✓ Estim complete", key=f"finish_{pid}", type="primary", use_container_width=True):
-                    updated = [dict(p) for p in patients]
-                    finish_estim(find_patient(updated, pid))
-                    commit(updated)
+            if stage == "Estim in Progress":
+                st.info(
+                    f"Estim started at {datetime.fromisoformat(patient['Actual Estim Start']).strftime('%I:%M:%S %p').lstrip('0') if patient.get('Actual Estim Start') else 'unknown'} · "
+                    f"Elapsed {elapsed_label(elapsed_estim(patient))} · Room {room}"
+                )
             elif stage == "Move to Provider":
-                if action_cols[0].button("↗ Patient moved", key=f"moved_{pid}", type="primary", use_container_width=True):
-                    updated = [dict(p) for p in patients]
-                    mark_patient_moved(find_patient(updated, pid))
-                    commit(updated)
+                st.warning(f"Estim complete. Move patient to Provider Room {patient.get('Provider Room') or PROVIDERS.get(patient.get('Status'), '—')}.")
+            elif stage == "At Provider":
+                st.info(f"Patient moved to Provider Room {patient.get('Provider Room') or PROVIDERS.get(patient.get('Status'), '—')}. Next: confirm provider has seen the patient.")
+            elif stage == "Provider Decision":
+                st.info("Provider has seen the patient. Confirm whether Estim is needed.")
+            elif stage == "Ready to Leave" and patient.get("Estim Skip Reason"):
+                st.caption(f"Estim skipped: {patient['Estim Skip Reason']}")
+
+            # Room preference and quick assignment
+            if stage in ("Waiting for Estim", "Provider Decision"):
+                r1, r2 = st.columns([2, 3])
+                current_room = patient.get("Estim Room") if patient.get("Estim Room") in ESTIM_ROOMS else "Auto"
+                room_choice = r1.selectbox(
+                    "Preferred Estim room",
+                    ["Auto"] + ESTIM_ROOMS,
+                    index=(["Auto"] + ESTIM_ROOMS).index(current_room),
+                    key=f"room_pref_{pid}",
+                )
+                preference = r2.text_input(
+                    "Room / bed preference (optional)",
+                    value=patient.get("Room Preference", ""),
+                    key=f"room_note_{pid}",
+                    placeholder="e.g. needs adjustable-height bed",
+                )
+                if r1.button("Save room preference", key=f"save_room_{pid}"):
+                    p = get_patient(patients, pid)
+                    p["Estim Room"] = "" if room_choice == "Auto" else room_choice
+                    p["Room Preference"] = preference.strip()
+                    save_and_refresh(patients)
+
+            # Actions by workflow stage
+            if stage == "Waiting for Estim":
+                room_options = ["Auto"] + ESTIM_ROOMS
+                selected = st.session_state.get(f"room_pref_{pid}", current_room if 'current_room' in locals() else "Auto")
+                selected_room = None if selected == "Auto" else selected
+                action_cols = st.columns([1, 1, 2])
+                if action_cols[0].button("Start Estim", key=f"start_{pid}", type="primary", use_container_width=True):
+                    try:
+                        p = get_patient(patients, pid)
+                        chosen = p.get("Estim Room") or selected_room
+                        start_estim(patients, p, chosen)
+                        save_and_refresh(patients)
+                    except ValueError as exc:
+                        st.error(str(exc))
+                if action_cols[1].button("Skip Estim", key=f"skip_wait_{pid}", use_container_width=True):
+                    choose_estim(get_patient(patients, pid), False, "Patient declined / not needed")
+                    save_and_refresh(patients)
+                action_cols[2].caption("Choose a preferred room above before starting, or leave Auto for the next available room.")
+
+            elif stage == "Estim in Progress":
+                action_cols = st.columns([1, 2])
+                if action_cols[0].button("Estim complete", key=f"finish_{pid}", type="primary", use_container_width=True):
+                    finish_estim(get_patient(patients, pid))
+                    save_and_refresh(patients)
+                with action_cols[1].popover("Change occupied room"):
+                    new_room = st.selectbox("Move to room", ESTIM_ROOMS, key=f"move_room_select_{pid}")
+                    if st.button("Confirm room change", key=f"move_room_{pid}"):
+                        p = get_patient(patients, pid)
+                        if room_is_available(patients, new_room, pid):
+                            p["Estim Room"] = new_room
+                            save_and_refresh(patients)
+                        else:
+                            st.error(f"Room {new_room} is already occupied.")
+
+            elif stage == "Move to Provider":
+                if st.button(f"Patient moved to Provider Room {patient.get('Provider Room') or PROVIDERS.get(patient.get('Status'), '')}", key=f"moved_{pid}", type="primary", use_container_width=True):
+                    mark_patient_moved(get_patient(patients, pid))
+                    save_and_refresh(patients)
+
+            elif stage == "At Provider":
+                if st.button("Provider seen", key=f"seen_after_estim_{pid}", type="primary", use_container_width=True):
+                    mark_provider_seen(get_patient(patients, pid))
+                    save_and_refresh(patients)
+
             elif stage == "Waiting for Provider":
-                if action_cols[0].button("✓ Provider seen", key=f"provider_seen_{pid}", type="primary", use_container_width=True):
-                    updated = [dict(p) for p in patients]
-                    mark_provider_seen(find_patient(updated, pid))
-                    commit(updated)
+                c1, c2 = st.columns(2)
+                if c1.button("Provider seen", key=f"seen_{pid}", type="primary", use_container_width=True):
+                    mark_provider_seen(get_patient(patients, pid))
+                    save_and_refresh(patients)
+                if c2.button("Skip Estim / ready to leave", key=f"skip_provider_{pid}", use_container_width=True):
+                    choose_estim(get_patient(patients, pid), False, "Patient declined / not needed")
+                    save_and_refresh(patients)
+
+            elif stage == "Provider Decision":
+                c1, c2 = st.columns(2)
+                if c1.button("Estim needed", key=f"decision_yes_{pid}", type="primary", use_container_width=True):
+                    choose_estim(get_patient(patients, pid), True)
+                    save_and_refresh(patients)
+                if c2.button("No Estim — ready to leave", key=f"decision_no_{pid}", use_container_width=True):
+                    choose_estim(get_patient(patients, pid), False, "Not needed after provider visit")
+                    save_and_refresh(patients)
+
             elif stage == "Ready to Leave":
-                if action_cols[0].button("✓ Complete visit", key=f"complete_{pid}", type="primary", use_container_width=True):
-                    updated = [dict(p) for p in patients]
-                    mark_completed(find_patient(updated, pid))
-                    commit(updated)
+                if st.button("Visit complete", key=f"complete_{pid}", type="primary", use_container_width=True):
+                    mark_completed(get_patient(patients, pid))
+                    save_and_refresh(patients)
+
             elif stage == "Completed":
-                if action_cols[0].button("Reopen visit", key=f"reopen_{pid}", use_container_width=True):
-                    updated = [dict(p) for p in patients]
-                    reopen_patient(find_patient(updated, pid))
-                    commit(updated)
+                if st.button("Reopen visit", key=f"reopen_{pid}"):
+                    reopen_patient(get_patient(patients, pid))
+                    save_and_refresh(patients)
 
-            # Secondary actions and edit panel
-            with st.expander("Edit / override", expanded=False):
-                current_provider_index = list(PROVIDERS).index(patient["Status"]) if patient.get("Status") in PROVIDERS else 0
-                with st.form(f"edit_{pid}"):
-                    edit_name = st.text_input("Patient last name / identifier", value=patient.get("Patient", ""))
-                    edit_provider = st.radio(
-                        "Provider", list(PROVIDERS.keys()),
-                        index=current_provider_index, horizontal=True, key=f"edit_provider_{pid}"
-                    )
-                    edit_appt = st.text_input("Appointment time", value=display_time(patient.get("Appt Time")))
-                    edit_arrival = st.text_input("Arrival time", value=display_time(patient.get("Arrival")))
-                    edit_estim = st.checkbox("Estim needed", value=bool(patient.get("Estim Needed", True)))
-                    edit_stage = st.selectbox("Current stage", STAGES, index=STAGES.index(stage), key=f"edit_stage_{pid}")
-                    edit_room = st.selectbox(
-                        "Estim room", ["Auto"] + ESTIM_ROOMS,
-                        index=(["Auto"] + ESTIM_ROOMS).index(patient.get("Estim Room"))
-                        if patient.get("Estim Room") in ESTIM_ROOMS else 0,
-                        key=f"edit_room_{pid}"
-                    )
-                    save_edit = st.form_submit_button("Save changes", type="primary", use_container_width=True)
-                if save_edit:
-                    new_appt = parse_time(edit_appt, now.date())
-                    new_arrival = parse_time(edit_arrival, now.date())
-                    if not edit_name.strip() or not new_appt or not new_arrival:
-                        st.error("Enter a patient identifier and valid appointment and arrival times.")
+            with st.expander("Edit patient details", expanded=False):
+                e1, e2, e3 = st.columns(3)
+                new_name = e1.text_input("Last name", value=patient.get("Patient", ""), key=f"edit_name_{pid}")
+                new_provider = e2.selectbox("Provider", list(PROVIDERS), index=list(PROVIDERS).index(patient.get("Status")) if patient.get("Status") in PROVIDERS else 0, key=f"edit_provider_{pid}")
+                new_appt = e3.text_input("Appointment", value=patient.get("Appt Time", ""), key=f"edit_appt_{pid}")
+                if st.button("Save patient details", key=f"edit_save_{pid}"):
+                    if not new_name.strip():
+                        st.error("Patient last name cannot be blank.")
+                    elif new_appt.strip() and not parse_time(new_appt):
+                        st.error("Enter a valid appointment time.")
                     else:
-                        updated = [dict(p) for p in patients]
-                        target = find_patient(updated, pid)
-                        target.update({
-                            "Patient": edit_name.strip(),
-                            "Status": edit_provider,
-                            "Provider Room": PROVIDERS[edit_provider],
-                            "Appt Time": format_time(new_appt),
-                            "Arrival": format_time(new_arrival),
-                            "Estim Needed": edit_estim,
-                            "Stage": edit_stage,
-                            "Estim Room": "" if edit_room == "Auto" else edit_room,
-                        })
-                        if not edit_estim:
-                            target["Estim Room"] = ""
-                            target["Estim Done"] = True
-                            target["Actual Estim Start"] = ""
-                            target["Actual Estim End"] = ""
-                            target["Stage"] = "Ready to Leave" if target.get("Provider Seen") else "Waiting for Provider"
-                        if edit_stage == "Estim in Progress" and not target.get("Actual Estim Start"):
-                            target["Actual Estim Start"] = now.strftime("%H:%M")
-                            if edit_room == "Auto":
-                                from scheduler import assign_estim_room
-                                target["Estim Room"] = assign_estim_room(updated, target) or ""
-                        if edit_stage == "Ready to Leave":
-                            target["Provider Seen"] = True
-                        commit(updated)
+                        p = get_patient(patients, pid)
+                        p["Patient"] = new_name.strip()
+                        p["Status"] = new_provider
+                        p["Provider Room"] = PROVIDERS[new_provider]
+                        p["Appt Time"] = display_time(new_appt) if new_appt.strip() else ""
+                        save_and_refresh(patients)
 
-# Daily administration
 st.divider()
-with st.expander("Daily administration"):
-    st.warning("Reset clears the shared board for everyone using this database.")
-    reset_confirm = st.checkbox("I understand this clears today's board.")
-    if st.button("Reset today's board", disabled=not reset_confirm):
-        try:
-            reset_patients(expected_revision=revision)
-            st.rerun()
-        except ConcurrentUpdateError as exc:
-            st.warning(str(exc))
+st.subheader("Daily Controls")
+with st.expander("Reset daily board"):
+    st.warning("This permanently clears today's temporary patient information.")
+    confirm = st.checkbox("I understand that this will clear today's board.")
+    if st.button("Reset today's board", disabled=not confirm, type="primary"):
+        reset_patients()
+        st.session_state["patients_expanded"] = False
+        st.rerun()
 
-st.caption(
-    "Operational workflow tracker only. Do not enter diagnoses, symptoms, medications, or clinical notes. "
-    "Use only an organization-approved environment for any real patient information."
-)
+st.caption("NEMS Estim · Temporary daily board · Times shown in Pacific Time")
