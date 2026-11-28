@@ -14,7 +14,7 @@ ALLOWED_FIELDS = {
     "Estim Needed", "Estim Decision Pending", "Estim Skip Reason", "Stage",
     "Estim Room", "Actual Estim Start", "Actual Estim End", "Provider Seen",
     "Provider Seen At", "Patient Moved", "Patient Moved At", "Estim Done",
-    "Flow Suggestion", "Conflict", "Created At", "Completed At", "Estim End",
+    "Flow Suggestion", "Flow Override", "Conflict", "Created At", "Completed At", "Estim End",
     "Room Preference",
 }
 
